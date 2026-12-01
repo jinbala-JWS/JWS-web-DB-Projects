@@ -68,10 +68,12 @@ def main():
     panel_series = {
         name: pd.Series(panel.loc[panel["품목명"] == name, month_cols].iloc[0].astype(float).values,
                         index=month_cols)
-        for cat_items in PULLABLE_ITEMS.values() for name in cat_items
+        for name in RONE_FORECAST
     }
     w_cat = category_weights()
     for cat_label in PULLABLE_ITEMS:
+        if not all(n in RONE_FORECAST for n in PULLABLE_ITEMS[cat_label]):
+            continue  # 07 교통(연료 pull)은 2026-12-02 추가분 — 11월 당시 계산에는 적용하지 않음(백테스트: backtest_transport_remainder_topdown.py)
         res = residual_topdown_for_category(
             cat_label, official, item_col, month_cols, TARGET, w_cat[cat_label],
             panel_series, RONE_FORECAST, fs.ets_forecast,

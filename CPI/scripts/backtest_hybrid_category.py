@@ -13,6 +13,7 @@ from pathlib import Path
 from scipy import stats
 
 SCRIPTS = Path(__file__).resolve().parent
+MANUAL_OVERRIDES = {"07 교통": "사용자결정 2026-12-02: remainder 탑다운(연료3품목 오피넷회귀 분리)"}
 ALPHA = 0.05
 
 
@@ -41,6 +42,12 @@ def classify():
             "채택방식": "탑다운" if significant else "바텀업",
         })
     result = pd.DataFrame(rows).sort_values("Wilcoxon_p")
+    # 사용자 결정으로 통계 판정과 다르게 고정한 카테고리 — 07 교통은 24개월 Wilcoxon상 순수 탑다운이 열세였지만
+    # (p=0.0014), 연료 3품목을 오피넷 회귀로 분리한 remainder 탑다운(residual_topdown.transport_topdown)으로
+    # 바꿔 검증한 결과 07 MAE 0.671→0.478%, bias +0.61→+0.07%로 개선돼 2026-12-02 탑다운으로 채택.
+    result["수동지정"] = ""
+    for cat, why in MANUAL_OVERRIDES.items():
+        result.loc[result["분류"] == cat, ["채택방식", "수동지정"]] = ["탑다운", why]
     result.to_csv(SCRIPTS / "category_method_selection.csv", index=False, encoding="utf-8-sig")
     print(result.round(4).to_string(index=False))
     return result
