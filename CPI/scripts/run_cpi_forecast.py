@@ -4,7 +4,8 @@ CPI 예측 자동 실행: 데이터 갱신 → 예측(현행 하이브리드·�
 
 순서: ① git pull(뉴스 점검 루틴이 올린 override 반영) ② 직전월 CPI 실적이 없으면 KOSIS에서 받기(기준개편 감지 시 중단)
 ③ 대상월 오피넷 MTD 갱신 ④ R-ONE 전세·월세 갱신 ⑤ forecast_monthly 실행 ⑥ 예측보고/ 에 보고서 작성 ⑦ 커밋·푸시
-이 PC 전용(KOSIS 키가 저장소 밖에 있음). 사용: python run_cpi_forecast.py [--month YYYY-MM] [--stage 20일] [--no-git]
+⑧ 텔레그램 1:1 발송(send_cpi_tg.py; 중단·실패 시에는 사유를 보냄). --no-tg로 끈다
+이 PC 전용(KOSIS 키가 저장소 밖에 있음). 사용: python run_cpi_forecast.py [--month YYYY-MM] [--stage 20일] [--no-git] [--no-tg]
 """
 import argparse
 import subprocess
@@ -18,6 +19,7 @@ import requests
 import forecast_monthly as fm
 import fetch_kosis_cpi as kosis
 from item_pattern_model import load_item_overrides
+from send_cpi_tg import format_report, send as send_tg
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent.parent
@@ -170,12 +172,28 @@ def write_report(res, stage, opinet_line, notes, previous):
     return path
 
 
+def stop(a, message: str) -> int:
+    print(f"중단: {message}")
+    if not a.no_tg:
+        send_tg(format_report(f"# CPI 예측 중단\n\n{message}\n\n예측치를 내지 않았습니다."))
+    return 2
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--month", default="")
     ap.add_argument("--stage", default="")
     ap.add_argument("--no-git", action="store_true")
+    ap.add_argument("--no-tg", action="store_true")
     a = ap.parse_args()
+    try:
+        return run(a)
+    except Exception as e:
+        stop(a, f"스크립트 실패 — {type(e).__name__}: {str(e)[:300]}")
+        raise
+
+
+def run(a):
     today = date.today()
     target = a.month or f"{today:%Y-%m}"
     stage = a.stage or ("상반월" if today.day <= 14 else "20일" if today.day <= 24 else "월말확정")
@@ -188,14 +206,11 @@ def main():
     try:
         update_actuals(fm.shift_month(target, -1), notes)
     except Abort as e:
-        print(f"중단: {e}")
-        return 2
+        return stop(a, str(e))
     except Exception as e:
-        print(f"중단: {fm.shift_month(target, -1)} CPI 실적을 받지 못했습니다 — {type(e).__name__}: {str(e)[:300]}")
-        return 2
+        return stop(a, f"{fm.shift_month(target, -1)} CPI 실적을 받지 못했습니다 — {type(e).__name__}: {str(e)[:300]}")
     if target in months_of(read_wide()):
-        print(f"중단: {target} 실적이 이미 발표돼 있습니다. --month로 다음 달을 지정하세요.")
-        return 2
+        return stop(a, f"{target} 실적이 이미 발표돼 있습니다. --month로 다음 달을 지정하세요.")
     opinet_line = update_opinet(target, notes)
     update_rone(fm.shift_month(target, -1), notes)
 
@@ -222,6 +237,8 @@ def main():
             print(f"⚠ {e}")
     print(f"\n===== 보고서: {path} =====")
     print(path.read_text(encoding="utf-8"))
+    if not a.no_tg:
+        send_tg(format_report(path.read_text(encoding="utf-8")))
     return 0
 
 
