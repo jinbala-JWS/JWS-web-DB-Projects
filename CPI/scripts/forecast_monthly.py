@@ -1,25 +1,20 @@
 """
-2026년 12월 CPI 예측 — 병행(그림자) 기록판 (2026-12-02 작성).
+월별 CPI 예측 — 현행 하이브리드 vs 품목 패턴모델 병행 (2026-12-02 작성, 2026-12-17 월 일반화).
 
 같은 입력으로 두 모델을 동시에 돌려 나란히 기록한다.
-  A. 현행 하이브리드(= forecast_november_2026.py와 같은 구조): 바텀업 458개(품목별 자동선택·이상치보정) → 편향보정 →
-     탑다운 → 하이브리드 결합 + 04 전세·월세 R-ONE remainder 탑다운 + 07 교통 remainder 탑다운(연료=오피넷 회귀).
-  B. 품목 패턴모델(item_pattern_model.forecast_items; 규칙은 그 모듈 docstring / 품목_변동패턴_분석.md §11):
+  A. 현행 하이브리드(공식): 바텀업(품목별 자동선택·이상치보정) → 편향보정 → 탑다운 → 하이브리드 결합
+     + 04 전세·월세 R-ONE remainder 탑다운 + 07 교통 remainder 탑다운(연료=오피넷 회귀).
+  B. 품목 패턴모델(item_pattern_model.forecast_items; 규칙은 품목_변동패턴_분석.md §11):
      실측항목=실측, 계단형·계절형=동월 전월비 중앙값, 급변형·점프혼재형=직전값(+기사 override), 추세형=비계절ETS.
 
-결과는 shadow_log_pattern_vs_hybrid.csv에 (실행일시, 대상월, 회차)별로 누적한다. 실제 지수가 나오면
-`python forecast_december_2026.py --evaluate`로 실제값·오차를 채운다. 어느 모델을 공식으로 삼을지는 이 로그의
-월별 실적이 쌓인 뒤 결정한다(24개월 백테스트에서 총지수 p=0.17로 유의하지 않았음).
+대상월은 --month(기본: 패널에 있는 마지막 실적월의 다음 달). 데이터 갱신까지 한 번에 하려면 run_cpi_forecast.py를 쓴다.
+결과는 shadow_log_pattern_vs_hybrid.csv에 (실행일시, 대상월, 회차)별로 누적한다. `--evaluate`는 실제 지수가 있는 달의 오차를 채운다.
 
-회차(--stage): 초기(월초, 오피넷 MTD 며칠분) / 상반월 / 20일 / 월말확정. 회차마다 오피넷 MTD를 먼저 갱신한다:
-    python append_opinet_mtd.py 2026-12
+전세·월세(R-ONE): t월 CPI는 (t-1)월 R-ONE을 1개월 시차 회귀(rone_vs_cpi_monthly.csv, CPI_t ~ RONE_{t-1})에 대입한다.
+(t-1)월 R-ONE이 아직 없으면 가장 최근 실측이 유지된다고 가정한 잠정치를 쓴다(--rone 전세=..,월세=..로 덮어쓰기 가능).
 
-전세·월세(R-ONE): 12월 CPI는 11월 R-ONE을 1개월 시차 회귀(rone_vs_cpi_monthly.csv, CPI_t ~ RONE_{t-1})에 대입한다.
-11월 R-ONE은 12월 중순에야 나오므로 그 전에는 가장 최근 실측(10월)이 유지된다고 가정한 잠정치를 쓰고(--rone으로 덮어쓰기),
-발표 후 `--rone 전세=0.35,월세=0.41`로 재실행한다. 회귀 표본에는 11월 CPI(이미 확정)와 10월 R-ONE의 쌍을 추가해 쓴다.
-
-사용:  python forecast_december_2026.py [--stage 초기] [--rone 전세=0.34,월세=0.40] [--no-log]
-       python forecast_december_2026.py --evaluate
+사용:  python forecast_monthly.py [--month 2026-12] [--stage 20일] [--rone 전세=0.31,월세=0.42] [--no-log]
+       python forecast_monthly.py --evaluate
 """
 import argparse
 import ctypes
@@ -40,9 +35,18 @@ from item_pattern_model import forecast_items
 
 warnings.filterwarnings("ignore")
 SCRIPTS = Path(__file__).resolve().parent
-TARGET = "2026-12"
-PREV = "2026-11"
-YEAR_AGO = "2025-12"
+TARGET = PREV = YEAR_AGO = None
+
+
+def shift_month(m: str, k: int) -> str:
+    y, mm = int(m[:4]), int(m[5:7])
+    t = y * 12 + mm - 1 + k
+    return f"{t // 12}-{t % 12 + 1:02d}"
+
+
+def set_target(month: str):
+    global TARGET, PREV, YEAR_AGO
+    TARGET, PREV, YEAR_AGO = month, shift_month(month, -1), shift_month(month, -12)
 SHADOW_LOG = SCRIPTS / "shadow_log_pattern_vs_hybrid.csv"
 CATS = ["01 식료품 및 비주류음료", "02 주류 및 담배", "03 의류 및 신발", "04 주택, 수도, 전기 및 연료",
         "05 가정용품 및 가사 서비스", "06 보건", "07 교통", "08 통신", "09 오락 및 문화", "10 교육",
@@ -58,7 +62,7 @@ def lower_priority():
 
 
 def rone_forecast(panel, month_cols, overrides: dict = None):
-    """전세·월세 12월 예측치와 사용한 R-ONE 입력/회귀계수. 반환: ({품목: 예측치}, 메모 dict)."""
+    """전세·월세 대상월 예측치와 사용한 R-ONE 입력/회귀계수. 반환: ({품목: 예측치}, 메모 dict)."""
     r = pd.read_csv(SCRIPTS / "rone_vs_cpi_monthly.csv", encoding="utf-8-sig")
     out, memo = {}, {}
     for n in ("전세", "월세"):
@@ -71,16 +75,16 @@ def rone_forecast(panel, month_cols, overrides: dict = None):
         last_rone_month = rr.index[-1]
         cpi_prev = (s[PREV] / s[month_cols[month_cols.index(PREV) - 1]] - 1) * 100
         if last_rone_month == month_cols[month_cols.index(PREV) - 1] and rr.index[-1] != PREV:
-            # CSV 마지막 행(2026-10)의 R-ONE과 11월 CPI 변동의 쌍을 추가
+            # CSV 마지막 행(t-2월)의 R-ONE과 (t-1)월 CPI 변동의 쌍을 추가
             x = np.append(x, float(rr[col_r].iloc[-1]))
             y = np.append(y, cpi_prev)
         slope, icpt = np.polyfit(x, y, 1)
         if overrides and n in overrides:
-            rone_nov, src = float(overrides[n]), "사용자 입력(11월 R-ONE 실측)"
+            rone_nov, src = float(overrides[n]), f"사용자 입력({PREV} R-ONE)"
         elif PREV in rr.index:
-            rone_nov, src = float(rr.loc[PREV, col_r]), "CSV의 11월 R-ONE 실측"
+            rone_nov, src = float(rr.loc[PREV, col_r]), f"{PREV} R-ONE 실측"
         else:
-            rone_nov, src = float(rr[col_r].iloc[-1]), f"잠정: {last_rone_month} R-ONE 유지 가정(11월 미발표)"
+            rone_nov, src = float(rr[col_r].iloc[-1]), f"잠정: {last_rone_month} R-ONE 유지 가정({PREV}분 미발표)"
         pct = icpt + slope * rone_nov
         out[n] = float(s[PREV] * (1 + pct / 100))
         memo[n] = {"R-ONE입력%": rone_nov, "근거": src, "slope": slope, "intercept": icpt, "n": len(x), "예측전월비%": pct}
@@ -93,7 +97,7 @@ def run_hybrid(panel, month_cols, official, item_col, opinet_cache, rone_fc):
     backtest = pd.read_csv(SCRIPTS / "all_tiers_forecast_vs_actual.csv")
     bu = bottom_up_for_month(panel, month_cols, opinet_cache, item_selection, TARGET)
     bu = apply_bias_correction_dynamic(bu, TARGET, backtest)
-    bu.to_csv(SCRIPTS / "december2026_bottomup_items.csv", index=False, encoding="utf-8-sig")
+    bu.to_csv(SCRIPTS / f"forecast_{TARGET}_bottomup_items.csv", index=False, encoding="utf-8-sig")
     bu_total = blend(bu["pred_corr"].values, bu["가중치"].values)
     td = top_down_for_month(official, item_col, month_cols, TARGET)
     td_total = td.loc[td["분류"] == "총지수", "탑다운예측"].iloc[0]
@@ -118,6 +122,7 @@ def run_stage(args):
     panel = pd.read_csv(SCRIPTS / "all_tiers_monthly_panel.csv", encoding="utf-8-sig")
     panel.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"] + list(panel.columns[6:])
     month_cols = sorted([c for c in panel.columns if c[:2] in ("19", "20")])
+    set_target(args.month or shift_month(month_cols[-1], 1))
     assert PREV in month_cols, f"{PREV} 실적이 패널에 없음 - fetch_kosis_cpi.py 먼저 실행"
     assert TARGET not in month_cols, f"{TARGET} 실적이 이미 패널에 있음 - 예측이 아니라 검증 단계"
     opinet_cache = {n: fs.load_opinet_series(f, c) for n, (f, c) in fs.OPINET_REGRESSOR.items()}
@@ -129,14 +134,14 @@ def run_stage(args):
     rone_fc, memo = rone_forecast(panel, month_cols, ov)
     for n, m in memo.items():
         print(f"R-ONE {n}: 입력 {m['R-ONE입력%']:.2f}% ({m['근거']}), 회귀 n={m['n']} slope={m['slope']:.4f} "
-              f"intercept={m['intercept']:.4f} -> 12월 전월비 {m['예측전월비%']:+.3f}% = {rone_fc[n]:.3f}")
+              f"intercept={m['intercept']:.4f} -> {TARGET} 전월비 {m['예측전월비%']:+.3f}% = {rone_fc[n]:.3f}")
 
     hybrid, hyb_total, bu_total, td_total = run_hybrid(panel, month_cols, official, item_col, opinet_cache, rone_fc)
 
     pm = forecast_items(TARGET, panel, official, item_col, month_cols, opinet_cache, fs.ets_forecast,
                         fs.regression_forecast, rone_forecast=rone_fc)
     items, cats, pm_total = pm["품목"], pm["대분류"], pm["총지수"]
-    items.to_csv(SCRIPTS / "december2026_pattern_items.csv", index=False, encoding="utf-8-sig")
+    items.to_csv(SCRIPTS / f"forecast_{TARGET}_pattern_items.csv", index=False, encoding="utf-8-sig")
 
     prev_tot = float(official.loc[official[item_col] == "0 총지수", PREV].iloc[0])
     ago_tot = float(official.loc[official[item_col] == "0 총지수", YEAR_AGO].iloc[0])
@@ -147,7 +152,7 @@ def run_stage(args):
 
     h = hybrid.set_index("분류")["최종예측"]
     c = cats.set_index("분류")["예측"]
-    cmp = pd.DataFrame({"직전(11월 실제)": [float(official.loc[official[item_col] == k, PREV].iloc[0]) for k in CATS],
+    cmp = pd.DataFrame({"직전 실제": [float(official.loc[official[item_col] == k, PREV].iloc[0]) for k in CATS],
                         "현행하이브리드": [h[k] for k in CATS], "패턴모델": [c[k] for k in CATS]}, index=CATS)
     cmp["차이(패턴-현행)"] = cmp["패턴모델"] - cmp["현행하이브리드"]
     print("\n" + cmp.round(3).to_string())
@@ -171,6 +176,10 @@ def run_stage(args):
             df = pd.concat([old, df], ignore_index=True)
         df.to_csv(SHADOW_LOG, index=False, encoding="utf-8-sig")
         print(f"\n병행 로그 기록: {SHADOW_LOG.name} (누적 {len(df)}행)")
+
+    return {"target": TARGET, "prev": PREV, "prev_total": prev_tot, "ago_total": ago_tot,
+            "hybrid_total": hyb_total, "pattern_total": pm_total, "table": cmp, "rone_fc": rone_fc, "rone_memo": memo,
+            "items": items}
 
 
 def evaluate():
@@ -196,8 +205,9 @@ def evaluate():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--month", default="", help="대상월 YYYY-MM (기본: 마지막 실적월의 다음 달)")
     ap.add_argument("--stage", default="초기", help="초기/상반월/20일/월말확정")
-    ap.add_argument("--rone", default="", help="11월 R-ONE 실측 전월비(%%): 전세=0.35,월세=0.41")
+    ap.add_argument("--rone", default="", help="직전월 R-ONE 전월비(%%): 전세=0.31,월세=0.42")
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--evaluate", action="store_true")
     a = ap.parse_args()
