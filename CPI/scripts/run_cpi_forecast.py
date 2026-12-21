@@ -56,7 +56,13 @@ def update_actuals(prev: str, notes: list):
     last = months_of(off)[-1]
     while last < prev:
         month = fm.shift_month(last, 1)
-        check = kosis.fetch_month(last.replace("-", ""))
+        try:
+            check = kosis.fetch_month(last.replace("-", ""))
+        except RuntimeError as e:
+            if "통계표가 존재하지" not in str(e):
+                raise
+            raise Abort("KOSIS의 옛 통계표(DT_1J22001, 2020=100)가 삭제됐습니다. 2025=100 새 표(DT_1M25001)로 패널·가중치를 "
+                        "다시 만들어야 예측할 수 있습니다(CPI/2025기준_개편내용.md).")
         kosis_total = float(check.loc[check["코드"] == "0", "지수"].iloc[0])
         stored = float(off.loc["0 총지수", last])
         if abs(kosis_total - stored) > 0.011:
