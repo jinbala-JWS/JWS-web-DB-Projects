@@ -21,12 +21,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 
-LETTER_TO_CAT = {
-    "A": "01 식료품 및 비주류음료", "B": "02 주류 및 담배", "C": "03 의류 및 신발",
-    "D": "04 주택, 수도, 전기 및 연료", "E": "05 가정용품 및 가사 서비스", "F": "06 보건",
-    "G": "07 교통", "H": "08 통신", "I": "09 오락 및 문화", "J": "10 교육",
-    "K": "11 음식 및 숙박", "L": "12 기타 상품 및 서비스",
-}
+from fetch_kosis_cpi import MAJOR as LETTER_TO_CAT
 
 
 def load_hybrid_selection() -> dict:
@@ -36,27 +31,31 @@ def load_hybrid_selection() -> dict:
 
 
 def category_weights() -> pd.Series:
-    """CPI_Tier_분류.csv(458개 leaf, 품목코드 첫 글자=대분류)로부터 대분류별 총가중치 산출."""
+    """CPI_Tier_분류.csv(455개 leaf, 품목코드 첫 글자=대분류)로부터 대분류별 총가중치 산출."""
     tier = pd.read_csv(SCRIPTS.parent / "CPI_Tier_분류.csv", encoding="utf-8-sig")
     tier.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"]
     tier["대분류"] = tier["품목코드"].str[0].map(LETTER_TO_CAT)
     return tier.groupby("대분류")["가중치"].sum()
 
 
-def _blend(vals, weights):
-    arith = np.average(vals, weights=weights)
-    geom = np.exp(np.average(np.log(vals), weights=weights))
-    return 0.5 * arith + 0.5 * geom
+def official_prev(official: pd.DataFrame, item_col: str, month: str):
+    """(총지수, {대분류: 지수}) — month의 공식 지수."""
+    s = official.drop_duplicates(subset=item_col, keep="first").set_index(item_col)[month]
+    return float(s["0 총지수"]), {c: float(s[c]) for c in LETTER_TO_CAT.values()}
 
 
-def bottomup_to_category(items_df: pd.DataFrame, pred_col: str, code_col: str = "품목코드",
-                          weight_col: str = "가중치") -> pd.DataFrame:
-    """458개 leaf 품목 예측치 DataFrame을 대분류(12)로 가중집계(산술+기하 50:50 블렌드)."""
-    df = items_df.copy()
+def bottomup_to_category(items_df: pd.DataFrame, pred_col: str, cat_prev: dict, prev_col: str = "직전",
+                         code_col: str = "품목코드", weight_col: str = "가중치") -> pd.DataFrame:
+    """품목 예측 → 대분류: 공식 직전월 대분류 지수 × Σw·예측 / Σw·직전.
+
+    2025=100 개편 때 바꾼 방식(이전: 지수 수준의 산술+기하 50:50 평균). 2025-01 이후는 품목 가중합이 공식 지수와
+    일치하므로 산술 Laspeyres가 정확한 식이고, 그 이전은 옛 가중치 연쇄 구간이라 수준 대신 증가율만 쓴다."""
+    df = items_df.dropna(subset=[pred_col, prev_col]).copy()
     df["대분류"] = df[code_col].str[0].map(LETTER_TO_CAT)
     rows = []
     for cat, g in df.groupby("대분류"):
-        rows.append({"분류": cat, "바텀업예측": _blend(g[pred_col].values, g[weight_col].values)})
+        growth = (g[weight_col] * g[pred_col]).sum() / (g[weight_col] * g[prev_col]).sum()
+        rows.append({"분류": cat, "바텀업예측": cat_prev[cat] * growth})
     return pd.DataFrame(rows)
 
 
@@ -81,24 +80,7 @@ def combine_hybrid(bottomup_by_cat: pd.DataFrame, topdown_by_cat: pd.DataFrame,
     return out
 
 
-def hybrid_total(hybrid_df: pd.DataFrame) -> float:
-    """카테고리별 최종예측을 가중치로 산술평균해 총지수 추정치 산출.
-    (대분류 12개는 이미 leaf 458개의 Laspeyres형 집계 결과라, leaf 단계와 달리
-    산술+기하 블렌드가 아니라 단순 가중산술평균을 쓴다.)
-
-    **24개월(2024-08~2026-07) 워크포워드로 검증한 결과** — 이 "카테고리 가중산술평균"
-    총지수 재구성 방식 자체를 고정하고 카테고리 선택만 바꿔봤을 때:
-      - 하이브리드(선택적 채택) 총지수 MAPE = 0.124%
-      - 순수 탑다운(12개 전부) 총지수 MAPE = 0.171%
-      - 순수 바텀업(12개 전부) 총지수 MAPE = 0.141%
-    하이브리드가 총지수 단계에서도 두 순수 방식보다 낫다(평균오차/바이어스는 -0.008%로
-    거의 0). 같은 12개월(2025-08~2026-07) 구간에서 기존 458개 leaf 직접블렌드 방식
-    (forecast_august_2026.py의 bottom_up())의 MAPE 0.178%와 비교해도 하이브리드
-    (0.150%)가 더 정확했다 — 근거: hybrid_total_backtest_24m.csv.
-
-    다만 **단일 개월 기준으로는 하이브리드가 항상 이기지 않는다**(2026-08 한 달만
-    보면 하이브리드 오차 +0.234%로 순수탑다운의 +0.102%보다 오히려 나빴다 —
-    apply_hybrid_august2026.py 참조). 24개월 평균으로 신뢰할 방식이지, 특정 한 달의
-    결과만으로 우열을 재판단하면 안 된다는 게 이 프로젝트의 반복되는 교훈이다.
-    """
-    return float(np.average(hybrid_df["최종예측"], weights=hybrid_df["가중치"]))
+def hybrid_total(hybrid_df: pd.DataFrame, total_prev: float, cat_prev: dict) -> float:
+    """총지수 = 직전 총지수 × Σ W·대분류예측 / Σ W·대분류직전."""
+    prev = hybrid_df["분류"].map(cat_prev)
+    return float(total_prev * (hybrid_df["가중치"] * hybrid_df["최종예측"]).sum() / (hybrid_df["가중치"] * prev).sum())

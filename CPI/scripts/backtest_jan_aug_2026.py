@@ -66,7 +66,7 @@ def bottom_up_for_month(panel, month_cols_sorted, opinet_cache, item_selection, 
             pred = fs.ets_forecast(hist, is_seasonal)
 
         rows.append({"품목코드": row["품목코드"], "품목명": item, "Tier": tier,
-                      "가중치": weight, "pred": pred})
+                      "가중치": weight, "pred": pred, "직전": float(raw_series[train_cols[-1]])})
     return pd.DataFrame(rows)
 
 
@@ -109,63 +109,3 @@ def top_down_for_month(official, item_col, month_cols_sorted, target):
     return pd.DataFrame(results)
 
 
-def blend(vals, weights):
-    arith = np.average(vals, weights=weights)
-    geom = np.exp(np.average(np.log(vals), weights=weights))
-    return 0.5 * arith + 0.5 * geom
-
-
-def main():
-    panel = pd.read_csv(SCRIPTS / "all_tiers_monthly_panel.csv", encoding="utf-8-sig")
-    panel.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"] + list(panel.columns[6:])
-    month_cols_sorted = sorted([c for c in panel.columns if c[:2] in ("19", "20")])
-    opinet_cache = {name: fs.load_opinet_series(f, c) for name, (f, c) in fs.OPINET_REGRESSOR.items()}
-    item_selection = fs.load_item_model_selection()
-    backtest = pd.read_csv(SCRIPTS / "all_tiers_forecast_vs_actual.csv")
-
-    official = pd.read_csv(SCRIPTS / "cpi_official_monthly_wide.csv", encoding="utf-8-sig")
-    item_col = official.columns[0]
-    official = official.drop_duplicates(subset=item_col, keep="first")
-
-    cat_sel = pd.read_csv(SCRIPTS / "category_method_selection.csv", encoding="utf-8-sig")
-    cat_sel_map = dict(zip(cat_sel["분류"], cat_sel["채택방식"]))
-    w_cat = category_weights()
-
-    ACTUAL_TOTAL = {m: official.loc[official[item_col] == "0 총지수", m].iloc[0] for m in TARGET_MONTHS}
-
-    summary_rows = []
-    for target in TARGET_MONTHS:
-        print(f"=== {target} 처리중 ===")
-        bu_items = bottom_up_for_month(panel, month_cols_sorted, opinet_cache, item_selection, target)
-        bu_items = apply_bias_correction_dynamic(bu_items, target, backtest)
-        bu_items.to_csv(SCRIPTS / f"backtest_{target}_bottomup_items.csv", index=False, encoding="utf-8-sig")
-
-        bu_total = blend(bu_items["pred_corr"].values, bu_items["가중치"].values)
-
-        td = top_down_for_month(official, item_col, month_cols_sorted, target)
-        td_total_row = td[td["분류"] == "총지수"]["탑다운예측"].iloc[0]
-        td_major = td[td["분류"].str.match(r"^\d\d ")]
-
-        bu_cat = bottomup_to_category(bu_items, pred_col="pred_corr")
-        hybrid = combine_hybrid(bu_cat, td_major.rename(columns={"탑다운예측": "탑다운예측"}), selection=cat_sel_map)
-        hyb_total = hybrid_total(hybrid)
-
-        actual = ACTUAL_TOTAL[target]
-        summary_rows.append({
-            "월": target, "실제총지수": actual,
-            "바텀업예측": bu_total, "바텀업오차%": (bu_total - actual) / actual * 100,
-            "탑다운예측(총지수자체)": td_total_row, "탑다운오차%": (td_total_row - actual) / actual * 100,
-            "하이브리드예측": hyb_total, "하이브리드오차%": (hyb_total - actual) / actual * 100,
-        })
-
-    out = pd.DataFrame(summary_rows)
-    out.to_csv(SCRIPTS / "backtest_jan_aug_2026_summary.csv", index=False, encoding="utf-8-sig")
-    print(out.round(4).to_string(index=False))
-    print(f"\n바텀업 MAPE(8개월): {out['바텀업오차%'].abs().mean():.4f}%")
-    print(f"탑다운 MAPE(8개월): {out['탑다운오차%'].abs().mean():.4f}%")
-    print(f"하이브리드 MAPE(8개월): {out['하이브리드오차%'].abs().mean():.4f}%")
-    return out
-
-
-if __name__ == "__main__":
-    main()

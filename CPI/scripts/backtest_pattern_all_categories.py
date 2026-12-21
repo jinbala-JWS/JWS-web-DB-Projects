@@ -32,8 +32,9 @@ EXCLUDE = ["휘발유", "경유", "등유", "자동차용LPG", "취사용LPG", "
 OPINET5 = ["휘발유", "경유", "등유", "자동차용LPG", "취사용LPG"]
 CACHE = SCRIPTS / "backtest_pattern_all_cache.csv"
 BASE = SCRIPTS / "backtest_pattern_all_baseline.csv"
-CATS = ["01 식료품 및 비주류음료", "02 주류 및 담배", "03 의류 및 신발", "04 주택, 수도, 전기 및 연료", "05 가정용품 및 가사 서비스",
-        "06 보건", "07 교통", "08 통신", "09 오락 및 문화", "10 교육", "11 음식 및 숙박", "12 기타 상품 및 서비스"]
+from fetch_kosis_cpi import MAJOR
+from forecast_monthly import lower_priority
+CATS = list(MAJOR.values())
 
 _G = {}
 
@@ -42,6 +43,7 @@ def _load():
     if _G:
         return _G
     import forecast_september_2026 as fs
+    lower_priority()
     panel = pd.read_csv(SCRIPTS / "all_tiers_monthly_panel.csv", encoding="utf-8-sig")
     panel.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"] + list(panel.columns[6:])
     months = sorted([c for c in panel.columns if c[:2] in ("19", "20")])
@@ -62,6 +64,8 @@ def month_task(t):
             continue
         s = pd.Series(r[months].astype(float).values, index=months)
         h = s[train]
+        if h.dropna().empty or pd.isna(s[t]):
+            continue
         row = {"월": t, "품목코드": r["품목코드"], "품목명": r["품목명"], "가중치": r["가중치"], "패턴": classify(h),
                "직전": float(h.iloc[-1]), "실제": float(s[t])}
         row.update(candidate_forecasts(h, t, fs.ets_forecast))
@@ -70,7 +74,7 @@ def month_task(t):
 
 
 def build_cache():
-    with get_context("spawn").Pool(9) as pool:
+    with get_context("spawn").Pool(4) as pool:
         out = []
         for i, rows in enumerate(pool.imap(month_task, SEL_T + TEST_T)):
             out += rows
@@ -83,9 +87,8 @@ def build_cache():
 def build_baseline():
     """현행 하이브리드 기준값 + 제외 7개 품목 예측(오피넷 회귀·전세월세 바텀업 pred_corr)."""
     from backtest_jan_aug_2026 import bottom_up_for_month, apply_bias_correction_dynamic, top_down_for_month
-    from hybrid_category_model import bottomup_to_category, combine_hybrid
+    from hybrid_category_model import bottomup_to_category, combine_hybrid, official_prev
     from residual_topdown import transport_topdown
-    from hybrid_category_model import category_weights
     g = _load()
     fs, panel, months = g["fs"], g["panel"], g["months"]
     opinet_cache = {n: fs.load_opinet_series(f, c) for n, (f, c) in fs.OPINET_REGRESSOR.items()}
@@ -96,23 +99,21 @@ def build_baseline():
     official = official.drop_duplicates(subset=ic, keep="first")
     sel = pd.read_csv(SCRIPTS / "category_method_selection.csv", encoding="utf-8-sig")
     sel_map = dict(zip(sel["분류"], sel["채택방식"]))
-    w_cat = category_weights()
-    rows, exrows = [], []
-    for t in SEL_T + TEST_T:
+    rows, exrows, burows = [], [], []
+    for t in TEST_T:  # 선택 구간은 캐시(품목 후보예측)만 쓰므로 기준값이 필요 없다
         train = [c for c in months if c < t]
-        f = SCRIPTS / f"backtest24m_{t}_bottomup_items.csv"
-        if f.exists():
-            bu = pd.read_csv(f, encoding="utf-8-sig")
-        else:
-            bu = bottom_up_for_month(panel, months, opinet_cache, item_selection, t)
-            bu = apply_bias_correction_dynamic(bu, t, backtest)
+        bu = bottom_up_for_month(panel, months, opinet_cache, item_selection, t)
+        bu = apply_bias_correction_dynamic(bu, t, backtest)
         if t in TEST_T:
             td = top_down_for_month(official, ic, months, t)
             td_major = td[td["분류"].str.match(r"^\d\d ")]
-            hyb = combine_hybrid(bottomup_to_category(bu, pred_col="pred_corr"), td_major, selection=sel_map)
-            res = transport_topdown(t, official, ic, months, panel, opinet_cache, w_cat["07 교통"], fs.ets_forecast,
+            _, cat_prev = official_prev(official, ic, train[-1])
+            hyb = combine_hybrid(bottomup_to_category(bu, "pred_corr", cat_prev), td_major, selection=sel_map)
+            res = transport_topdown(t, official, ic, months, panel, opinet_cache, fs.ets_forecast,
                                     fs.regression_forecast, remainder_seasonal=True, use_overrides=False)
             hyb.loc[hyb["분류"] == "07 교통", "최종예측"] = res["탑다운예측"]
+            for n07, v07 in bottomup_to_category(bu, "pred_corr", cat_prev).set_index("분류")["바텀업예측"].items():
+                burows.append({"월": t, "분류": n07, "바텀업": v07})
             for _, r in hyb.iterrows():
                 rows.append({"월": t, "분류": r["분류"], "기준예측": r["최종예측"], "채택방식": r["채택방식"], "가중치": r["가중치"]})
         # 제외 7개 품목의 예측(모든 변형 공통)
@@ -128,6 +129,7 @@ def build_baseline():
                            "실제": float(s[t]), "예측": fc})
         print("baseline", t, flush=True)
     pd.DataFrame(rows).to_csv(BASE, index=False, encoding="utf-8-sig")
+    pd.DataFrame(burows).to_csv(SCRIPTS / "backtest_pattern_all_bottomup.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(exrows).to_csv(SCRIPTS / "backtest_pattern_all_excluded.csv", index=False, encoding="utf-8-sig")
 
 

@@ -3,7 +3,7 @@
 
 같은 입력으로 두 모델을 동시에 돌려 나란히 기록한다.
   A. 현행 하이브리드(공식): 바텀업(품목별 자동선택·이상치보정) → 편향보정 → 탑다운 → 하이브리드 결합
-     + 04 전세·월세 R-ONE remainder 탑다운 + 07 교통 remainder 탑다운(연료=오피넷 회귀).
+     전세·월세는 R-ONE 예측치를 바텀업에 넣고, 07 교통은 remainder 탑다운(연료=오피넷 회귀).
   B. 품목 패턴모델(item_pattern_model.forecast_items; 규칙은 품목_변동패턴_분석.md §11):
      실측항목=실측, 계단형·계절형=동월 전월비 중앙값, 급변형·점프혼재형=직전값(+기사 override), 추세형=비계절ETS.
 
@@ -27,10 +27,11 @@ import pandas as pd
 
 import forecast_september_2026 as fs
 from backtest_jan_aug_2026 import (
-    bottom_up_for_month, apply_bias_correction_dynamic, top_down_for_month, blend,
+    bottom_up_for_month, apply_bias_correction_dynamic, top_down_for_month,
 )
-from hybrid_category_model import bottomup_to_category, combine_hybrid, hybrid_total, category_weights
-from residual_topdown import PULLABLE_ITEMS, residual_topdown_for_category, transport_topdown
+from hybrid_category_model import bottomup_to_category, combine_hybrid, hybrid_total, official_prev
+from fetch_kosis_cpi import MAJOR
+from residual_topdown import transport_topdown
 from item_pattern_model import forecast_items
 
 warnings.filterwarnings("ignore")
@@ -48,9 +49,8 @@ def set_target(month: str):
     global TARGET, PREV, YEAR_AGO
     TARGET, PREV, YEAR_AGO = month, shift_month(month, -1), shift_month(month, -12)
 SHADOW_LOG = SCRIPTS / "shadow_log_pattern_vs_hybrid.csv"
-CATS = ["01 식료품 및 비주류음료", "02 주류 및 담배", "03 의류 및 신발", "04 주택, 수도, 전기 및 연료",
-        "05 가정용품 및 가사 서비스", "06 보건", "07 교통", "08 통신", "09 오락 및 문화", "10 교육",
-        "11 음식 및 숙박", "12 기타 상품 및 서비스"]
+CATS = list(MAJOR.values())
+BASE = "2025=100"
 
 
 def lower_priority():
@@ -97,24 +97,23 @@ def run_hybrid(panel, month_cols, official, item_col, opinet_cache, rone_fc):
     backtest = pd.read_csv(SCRIPTS / "all_tiers_forecast_vs_actual.csv")
     bu = bottom_up_for_month(panel, month_cols, opinet_cache, item_selection, TARGET)
     bu = apply_bias_correction_dynamic(bu, TARGET, backtest)
+    # 전세·월세는 R-ONE 실측 기반 예측치를 넣고 04는 다른 품목과 함께 바텀업(2025=100 재검증: remainder 탑다운보다 정확)
+    for n, v in rone_fc.items():
+        bu.loc[bu["품목명"] == n, "pred_corr"] = v
     bu.to_csv(SCRIPTS / f"forecast_{TARGET}_bottomup_items.csv", index=False, encoding="utf-8-sig")
-    bu_total = blend(bu["pred_corr"].values, bu["가중치"].values)
+    total_prev, cat_prev = official_prev(official, item_col, PREV)
+    ok = bu.dropna(subset=["pred_corr", "직전"])
+    bu_total = total_prev * (ok["가중치"] * ok["pred_corr"]).sum() / (ok["가중치"] * ok["직전"]).sum()
     td = top_down_for_month(official, item_col, month_cols, TARGET)
     td_total = td.loc[td["분류"] == "총지수", "탑다운예측"].iloc[0]
     td_major = td[td["분류"].str.match(r"^\d\d ")].copy()
-    w_cat = category_weights()
-    panel_series = {n: pd.Series(panel.loc[panel["품목명"] == n, month_cols].iloc[0].astype(float).values, index=month_cols)
-                    for n in rone_fc}
-    res = residual_topdown_for_category("04 주택, 수도, 전기 및 연료", official, item_col, month_cols, TARGET,
-                                        w_cat["04 주택, 수도, 전기 및 연료"], panel_series, rone_fc, fs.ets_forecast)
-    td_major.loc[td_major["분류"] == "04 주택, 수도, 전기 및 연료", "탑다운예측"] = res["탑다운예측"]
     cat_sel = pd.read_csv(SCRIPTS / "category_method_selection.csv", encoding="utf-8-sig")
-    hybrid = combine_hybrid(bottomup_to_category(bu, pred_col="pred_corr"), td_major,
+    hybrid = combine_hybrid(bottomup_to_category(bu, "pred_corr", cat_prev), td_major,
                             selection=dict(zip(cat_sel["분류"], cat_sel["채택방식"]))).sort_values("분류")
-    t07 = transport_topdown(TARGET, official, item_col, month_cols, panel, opinet_cache, w_cat["07 교통"],
+    t07 = transport_topdown(TARGET, official, item_col, month_cols, panel, opinet_cache,
                             fs.ets_forecast, fs.regression_forecast, remainder_seasonal=True, use_overrides=True)
     hybrid.loc[hybrid["분류"] == "07 교통", "최종예측"] = t07["탑다운예측"]
-    return hybrid, hybrid_total(hybrid), bu_total, td_total
+    return hybrid, hybrid_total(hybrid, total_prev, cat_prev), bu_total, td_total
 
 
 def run_stage(args):
@@ -163,7 +162,7 @@ def run_stage(args):
 
     if not args.no_log:
         row = {"실행일시": datetime.now().strftime("%Y-%m-%d %H:%M"), "대상월": TARGET, "회차": args.stage,
-               "직전실제": prev_tot, "현행하이브리드": hyb_total, "패턴모델": pm_total,
+               "기준": BASE, "직전실제": prev_tot, "현행하이브리드": hyb_total, "패턴모델": pm_total,
                "바텀업": bu_total, "탑다운": td_total,
                "전세예측": rone_fc["전세"], "월세예측": rone_fc["월세"],
                "R-ONE근거": memo["전세"]["근거"], "실제": np.nan, "현행오차%": np.nan, "패턴오차%": np.nan}
@@ -183,7 +182,7 @@ def run_stage(args):
 
 
 def evaluate():
-    """로그의 실제값/오차 열을 공식 지수로 채운다(대상월 실적이 official에 있을 때)."""
+    """로그의 실적 열을 채운다. 지수 기준(2020=100 → 2025=100)이 섞여 있으므로 **전월비**로 비교한다(오차는 %p)."""
     if not SHADOW_LOG.exists():
         print("로그 없음")
         return
@@ -191,15 +190,20 @@ def evaluate():
     off = pd.read_csv(SCRIPTS / "cpi_official_monthly_wide.csv", encoding="utf-8-sig")
     ic = off.columns[0]
     off = off.drop_duplicates(subset=ic, keep="first").set_index(ic)
+    if "기준" not in lg.columns:
+        lg.insert(3, "기준", "2020=100")
+    lg["기준"] = lg["기준"].fillna("2020=100")
     for i, r in lg.iterrows():
         t = r["대상월"]
         if t in off.columns and pd.notna(off.loc["0 총지수", t]):
             a = float(off.loc["0 총지수", t])
+            act = (a / float(off.loc["0 총지수", shift_month(t, -1)]) - 1) * 100
             lg.loc[i, "실제"] = a
-            lg.loc[i, "현행오차%"] = (r["현행하이브리드"] / a - 1) * 100
-            lg.loc[i, "패턴오차%"] = (r["패턴모델"] / a - 1) * 100
+            lg.loc[i, "실제전월비%"] = act
+            lg.loc[i, "현행오차%"] = (r["현행하이브리드"] / r["직전실제"] - 1) * 100 - act
+            lg.loc[i, "패턴오차%"] = (r["패턴모델"] / r["직전실제"] - 1) * 100 - act
     lg.to_csv(SHADOW_LOG, index=False, encoding="utf-8-sig")
-    show = lg[["대상월", "회차", "현행하이브리드", "패턴모델", "실제", "현행오차%", "패턴오차%"]]
+    show = lg[["대상월", "회차", "기준", "현행하이브리드", "패턴모델", "실제", "현행오차%", "패턴오차%"]]
     print(show.round(3).to_string(index=False))
 
 

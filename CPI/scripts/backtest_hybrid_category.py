@@ -58,18 +58,14 @@ def backtest_hybrid(selection: pd.DataFrame):
     df.columns = ["월", "분류", "방식", "예측", "실제", "오차", "오차%"]
 
     method_map = dict(zip(selection["분류"], selection["채택방식"]))
+    df = df[df["방식"].isin(["바텀업", "탑다운"])].copy()
     df["채택"] = df["분류"].map(method_map)
     hybrid = df[df["방식"] == df["채택"]].copy()
 
     # 대분류 가중치(카테고리 자체 비교이므로 CPI_Tier_분류.csv 각 대분류 총가중치 사용)
     tier = pd.read_csv(SCRIPTS.parent / "CPI_Tier_분류.csv", encoding="utf-8-sig")
     tier.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"]
-    LETTER_TO_CAT = {
-        "A": "01 식료품 및 비주류음료", "B": "02 주류 및 담배", "C": "03 의류 및 신발",
-        "D": "04 주택, 수도, 전기 및 연료", "E": "05 가정용품 및 가사 서비스", "F": "06 보건",
-        "G": "07 교통", "H": "08 통신", "I": "09 오락 및 문화", "J": "10 교육",
-        "K": "11 음식 및 숙박", "L": "12 기타 상품 및 서비스",
-    }
+    from fetch_kosis_cpi import MAJOR as LETTER_TO_CAT
     tier["대분류"] = tier["품목코드"].str[0].map(LETTER_TO_CAT)
     cat_weight = tier.groupby("대분류")["가중치"].sum()
 

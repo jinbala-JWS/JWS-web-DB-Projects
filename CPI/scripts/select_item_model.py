@@ -103,7 +103,7 @@ def main():
     panel = pd.read_csv(SCRIPTS / "all_tiers_monthly_panel.csv", encoding="utf-8-sig")
     panel.columns = ["품목코드", "품목명", "가중치", "Tier", "분류근거", "비고"] + list(panel.columns[6:])
     month_cols = sorted([c for c in panel.columns if c[:2] in ("19", "20")])
-    test_months = [c for c in month_cols if "2024-08" <= c <= "2026-08"]
+    test_months = [c for c in month_cols if c >= "2024-08"]
 
     target = panel[(panel["Tier"] != "B") & (~panel["품목명"].isin(RESOLVED)) &
                     (~panel["품목명"].isin(TESTED_REJECTED)) & (panel["가중치"] >= MIN_WEIGHT)]
@@ -112,6 +112,8 @@ def main():
     results = []
     for i, (_, r) in enumerate(target.iterrows()):
         series = pd.Series(r[month_cols].astype(float).values, index=month_cols).interpolate(limit_area="inside")
+        if pd.isna(series.get("2023-01")):
+            continue  # 2025 개편 신규 품목처럼 과거가 짧으면 기본값(비계절ETS) 유지
         mapes = evaluate_item(series, month_cols, test_months)
         if not mapes:
             continue

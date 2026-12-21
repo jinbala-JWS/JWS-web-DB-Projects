@@ -20,12 +20,7 @@ warnings.filterwarnings("ignore")
 
 SCRIPTS = Path(__file__).resolve().parent
 
-LETTER_TO_CAT = {
-    "A": "01 식료품 및 비주류음료", "B": "02 주류 및 담배", "C": "03 의류 및 신발",
-    "D": "04 주택, 수도, 전기 및 연료", "E": "05 가정용품 및 가사 서비스", "F": "06 보건",
-    "G": "07 교통", "H": "08 통신", "I": "09 오락 및 문화", "J": "10 교육",
-    "K": "11 음식 및 숙박", "L": "12 기타 상품 및 서비스",
-}
+from fetch_kosis_cpi import MAJOR as LETTER_TO_CAT
 
 
 def ets_forecast(hist: pd.Series, is_seasonal: bool) -> float:
@@ -70,6 +65,7 @@ def run():
     bu["대분류"] = bu[code_col].str[0].map(LETTER_TO_CAT)
 
     test_months = sorted([c.replace("pred_", "") for c in bu_cols if c.startswith("pred_")])
+    panel = pd.read_csv(SCRIPTS / "all_tiers_monthly_panel.csv", encoding="utf-8-sig").set_index("품목코드")
     print(f"백테스트 대상 월: {test_months[0]} ~ {test_months[-1]} ({len(test_months)}개월)")
 
     records = []
@@ -88,13 +84,16 @@ def run():
 
         # 바텀업: 해당 월의 458개 leaf pred를 대분류로 집계
         pred_col, actual_col = f"pred_{m}", f"actual_{m}"
-        sub = bu[[weight_col, "대분류", pred_col]].dropna()
+        prev_m = month_cols_sorted[month_cols_sorted.index(m) - 1]
+        sub = bu[[weight_col, "대분류", pred_col]].assign(직전=panel.loc[bu[code_col], prev_m].values).dropna()
         for cat, g in sub.groupby("대분류"):
-            pred_bu = blend(g[pred_col].values, g[weight_col].values)
             actual_row = major_rows.loc[major_rows[item_col] == cat, m]
             if len(actual_row) == 0 or pd.isna(actual_row.iloc[0]):
                 continue
-            records.append({"월": m, "분류": cat, "방식": "바텀업", "예측": pred_bu, "실제": actual_row.iloc[0]})
+            cat_prev = float(major_rows.loc[major_rows[item_col] == cat, prev_m].iloc[0])
+            anchored = cat_prev * (g[weight_col] * g[pred_col]).sum() / (g[weight_col] * g["직전"]).sum()
+            for how, pred_bu in (("바텀업", anchored), ("바텀업(옛 블렌드)", blend(g[pred_col].values, g[weight_col].values))):
+                records.append({"월": m, "분류": cat, "방식": how, "예측": pred_bu, "실제": actual_row.iloc[0]})
 
     out = pd.DataFrame(records)
     out["오차"] = out["예측"] - out["실제"]

@@ -30,104 +30,73 @@
 import numpy as np
 import pandas as pd
 
+from fetch_kosis_cpi import MAJOR
 from transport_overrides import load_overrides
 
-# {카테고리명(official 라벨과 동일): {품목명: 가중치}}
+# {카테고리명(official 라벨): 실측으로 따로 예측하는 품목}. 가중치는 패널에서 읽는다(2025=100 개편 때 하드코딩 제거).
 PULLABLE_ITEMS = {
-    "04 주택, 수도, 전기 및 연료": {"전세": 54.2, "월세": 44.9},
-    "07 교통": {"휘발유": 24.1, "경유": 16.3, "자동차용LPG": 2.8},
+    "07 교통": ["휘발유", "경유", "자동차용LPG"],
 }
+LETTER = {v: k for k, v in MAJOR.items()}
 
 
-def build_remainder_series(cat_series: pd.Series, cat_weight: float,
-                            pulled_series: dict, pulled_weights: dict) -> pd.Series:
-    """카테고리 히스토리에서 pulled 항목 기여분을 제거한 remainder 시계열(가중치 W_rem 기준 지수)."""
-    w_pulled_sum = sum(pulled_weights.values())
-    w_rem = cat_weight - w_pulled_sum
-    acc = cat_series * cat_weight
-    for name, w in pulled_weights.items():
-        acc = acc - w * pulled_series[name]
-    return acc / w_rem, w_rem
+def remainder_index(rest: pd.DataFrame, months: list) -> pd.Series:
+    """rest(패널 행들)의 고정가중 연쇄지수. 두 달 모두 값이 있는 품목만으로 증가율을 이어 붙여
+    신규 품목(2025-01~)이 들어오는 시점의 계단이 생기지 않게 하고, 마지막 달 수준을 가중평균에 맞춘다."""
+    v = rest[months].astype(float).values
+    w = rest["가중치"].astype(float).values[:, None]
+    ok = ~np.isnan(v[:, 1:]) & ~np.isnan(v[:, :-1])
+    g = np.nansum(np.where(ok, w * v[:, 1:], 0), axis=0) / np.nansum(np.where(ok, w * v[:, :-1], 0), axis=0)
+    path = np.concatenate([[1.0], np.cumprod(g)])
+    last = ~np.isnan(v[:, -1])
+    level = (w[last, 0] * v[last, -1]).sum() / w[last, 0].sum()
+    return pd.Series(path / path[-1] * level, index=months)
 
 
-def residual_topdown_for_category(category_label: str, official: pd.DataFrame, item_col: str,
-                                    month_cols_sorted: list, target: str, cat_weight: float,
-                                    panel_series: dict, pulled_forecasts: dict,
-                                    ets_forecast_fn, extra_pulled: dict = None,
-                                    remainder_seasonal: bool = True) -> dict:
-    """
-    category_label의 카테고리 전체 탑다운 대신 remainder-탑다운 + pulled 바텀업 재조합을 수행.
-
-    panel_series: {품목명: pd.Series(월 index -> 실측 지수, 전체 히스토리)} - pullable 항목용
-    pulled_forecasts: {품목명: target월 예측치(실측기반, 예: R-ONE 보정 바텀업)}
-    extra_pulled: {품목명: (가중치, target월 예측치)} - 그 달만 추가로 빼는 특별이슈 항목
-                  (transport_overrides.load_overrides 결과). panel_series에 그 품목 시계열이 있어야 한다.
-    remainder_seasonal: remainder에 계절ETS(True) / 비계절ETS(False) 적용
-    ets_forecast_fn: forecast_september_2026.ets_forecast 같은 (hist, is_seasonal) -> pred 함수
-
-    반환: {"탑다운예측": 재조합된 카테고리 최종값, "remainder예측": remainder 자체 예측,
-          "remainder가중치": w_rem}
-    """
-    pulled_weights = dict(PULLABLE_ITEMS[category_label])
-    pulled_forecasts = dict(pulled_forecasts)
-    for name, (w, fc) in (extra_pulled or {}).items():
-        pulled_weights[name] = w
-        pulled_forecasts[name] = fc
-    cat_row = official[official[item_col] == category_label].iloc[0]
-    cat_series = pd.Series({c: float(cat_row[c]) for c in month_cols_sorted})
-
-    remainder_series, w_rem = build_remainder_series(
-        cat_series, cat_weight,
-        {name: panel_series[name] for name in pulled_weights}, pulled_weights,
-    )
-
-    train_cols = [c for c in month_cols_sorted if c < target]
-    hist_rem = remainder_series[train_cols].dropna()
-    pred_rem = ets_forecast_fn(hist_rem, is_seasonal=remainder_seasonal)
-
-    combined = pred_rem * w_rem
-    for name, w in pulled_weights.items():
-        combined += w * pulled_forecasts[name]
-    combined /= cat_weight
-
-    return {"탑다운예측": combined, "remainder예측": pred_rem, "remainder가중치": w_rem}
-
-
-def transport_topdown(target: str, official: pd.DataFrame, item_col: str, month_cols_sorted: list, panel: pd.DataFrame,
-                      opinet_cache: dict, cat_weight: float, ets_forecast_fn, regression_fn,
-                      remainder_seasonal: bool = True, use_overrides: bool = True, fuel_forecasts: dict = None) -> dict:
-    """
-    07 교통 remainder 탑다운(2026-12-02 사용자 결정): 휘발유·경유·자동차용LPG는 오피넷 월평균 회귀
-    (regression_fn = forecast_september_2026.regression_forecast; 휘발유·경유 월평균은 네이버 증권 기준,
-    append_opinet_mtd.py가 raw_opinet_*.tsv에 기록)로, 교통_요금개정_override.csv에 그 달 이벤트(택시·버스·
-    지하철 요금 인상 등)가 있는 품목은 직전월 지수 × (1+변동률)로 빼고, 나머지만 계절ETS 탑다운한다.
-
-    panel: 컬럼 [품목명, <월 컬럼들>]을 가진 all_tiers_monthly_panel DataFrame.
-    fuel_forecasts: {연료품목: 예측치}를 주면 회귀 대신 그 값을 쓴다(바텀업 단계의 편향보정 후 pred_corr 전달용).
-    반환: residual_topdown_for_category 결과 + {"연료예측": {...}, "특별이슈": {...}}
-    """
-    cat = "07 교통"
-    train = [c for c in month_cols_sorted if c < target]
+def residual_topdown_for_category(category_label: str, official: pd.DataFrame, item_col: str, months: list,
+                                  target: str, panel: pd.DataFrame, pulled_forecasts: dict, ets_forecast_fn,
+                                  remainder_seasonal: bool = True) -> dict:
+    """pulled_forecasts의 품목은 그 예측치를, 나머지 품목은 연쇄지수에 ETS를 적용해 합친다.
+    대분류 = 공식 직전월 지수 × (Σ 새 값의 가중합) / (Σ 직전월 가중합).
+    반환: {"탑다운예측", "remainder예측"(지수), "remainder가중치"}"""
+    train = [c for c in months if c < target]
     prev = train[-1]
-    names = set(PULLABLE_ITEMS[cat])
-    series = lambda n: pd.Series(panel.loc[panel["품목명"] == n, month_cols_sorted].iloc[0].astype(float).values,
-                                 index=month_cols_sorted)
-    panel_series = {n: series(n) for n in names}
+    rows = panel[(panel["품목코드"].str[0] == LETTER[category_label]) & panel[prev].notna()]
+    pulled = rows[rows["품목명"].isin(pulled_forecasts)]
+    rest = rows[~rows["품목명"].isin(pulled_forecasts)]
+    rem = remainder_index(rest, train)
+    pred_rem = ets_forecast_fn(rem, is_seasonal=remainder_seasonal)
+    w_rem = float(rest["가중치"].sum())
+    prev_rem = w_rem * float(rem[prev])
+    num = w_rem * pred_rem + sum(w * pulled_forecasts[n] for n, w in zip(pulled["품목명"], pulled["가중치"]))
+    den = prev_rem + float((pulled["가중치"] * pulled[prev].astype(float)).sum())
+    cat_prev = float(official.loc[official[item_col] == category_label, prev].iloc[0])
+    return {"탑다운예측": cat_prev * num / den, "remainder예측": pred_rem, "remainder가중치": w_rem}
+
+
+def transport_topdown(target: str, official: pd.DataFrame, item_col: str, months: list, panel: pd.DataFrame,
+                      opinet_cache: dict, ets_forecast_fn, regression_fn, remainder_seasonal: bool = True,
+                      use_overrides: bool = True, fuel_forecasts: dict = None) -> dict:
+    """07 교통 remainder 탑다운(2026-12-02 사용자 결정): 휘발유·경유·자동차용LPG는 오피넷 월평균 회귀,
+    교통_요금개정_override.csv에 그 달 이벤트가 있는 품목은 직전월 × (1+변동률), 나머지만 계절ETS."""
+    cat = "07 교통"
+    train = [c for c in months if c < target]
+    prev = train[-1]
+    series = lambda n: pd.Series(panel.loc[panel["품목명"] == n, months].iloc[0].astype(float).values, index=months)
     fuel_fc = {}
     for n in PULLABLE_ITEMS[cat]:
         if fuel_forecasts and n in fuel_forecasts:
             fuel_fc[n] = float(fuel_forecasts[n])
             continue
         ext = opinet_cache[n]
-        fuel_fc[n] = regression_fn(panel_series[n][train], ext[ext.index.isin(train)], ext.get(target, np.nan))
+        fuel_fc[n] = regression_fn(series(n)[train], ext[ext.index.isin(train)], ext.get(target, np.nan))
     extra = {}
     if use_overrides:
         from transport_overrides import transport_weights
-        prev_actual = {n: float(series(n)[prev]) for n in transport_weights() if n not in names}
+        prev_actual = {n: float(series(n)[prev]) for n in transport_weights() if n not in fuel_fc}
         extra = load_overrides(target, prev_actual)
-        for n in extra:
-            panel_series[n] = series(n)
-    res = residual_topdown_for_category(cat, official, item_col, month_cols_sorted, target, cat_weight, panel_series,
-                                        fuel_fc, ets_forecast_fn, extra_pulled=extra, remainder_seasonal=remainder_seasonal)
+    res = residual_topdown_for_category(cat, official, item_col, months, target, panel,
+                                        {**fuel_fc, **{n: fc for n, (_, fc) in extra.items()}},
+                                        ets_forecast_fn, remainder_seasonal=remainder_seasonal)
     res["연료예측"], res["특별이슈"] = fuel_fc, extra
     return res

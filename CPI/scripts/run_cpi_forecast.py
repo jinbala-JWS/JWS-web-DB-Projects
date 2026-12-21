@@ -56,21 +56,15 @@ def update_actuals(prev: str, notes: list):
     last = months_of(off)[-1]
     while last < prev:
         month = fm.shift_month(last, 1)
-        try:
-            check = kosis.fetch_month(last.replace("-", ""))
-        except RuntimeError as e:
-            if "통계표가 존재하지" not in str(e):
-                raise
-            raise Abort("KOSIS의 옛 통계표(DT_1J22001, 2020=100)가 삭제됐습니다. 2025=100 새 표(DT_1M25001)로 패널·가중치를 "
-                        "다시 만들어야 예측할 수 있습니다(CPI/2025기준_개편내용.md).")
+        check = kosis.fetch_month(last.replace("-", ""))
         kosis_total = float(check.loc[check["코드"] == "0", "지수"].iloc[0])
         stored = float(off.loc["0 총지수", last])
         if abs(kosis_total - stored) > 0.011:
-            raise Abort(f"KOSIS의 {last} 총지수 {kosis_total}가 저장값 {stored}와 다릅니다. 2025=100 기준개편(2026-12-18 공표)로 "
-                        "지수 체계가 바뀐 것으로 보입니다. 패널(가중치·품목)을 새 기준으로 다시 만들기 전에는 예측할 수 없습니다.")
+            raise Abort(f"KOSIS의 {last} 총지수 {kosis_total}가 저장값 {stored}와 다릅니다. 지수가 소급 개정된 것으로 보입니다. "
+                        "build_base2025.py로 패널을 다시 만들어야 예측할 수 있습니다.")
         df = kosis.fetch_month(month.replace("-", ""))
         backup = {p: p.read_bytes() for p in (OFFICIAL, PANEL)}
-        df.to_csv(SCRIPTS / f"kosis_cpi_{month.replace('-', '')}.csv", index=False, encoding="utf-8-sig")
+        df.to_csv(SCRIPTS / f"kosis2025_cpi_{month.replace('-', '')}.csv", index=False, encoding="utf-8-sig")
         kosis.update_panels(df, month.replace("-", ""))
         for p in (OFFICIAL, PANEL):
             d = pd.read_csv(p, encoding="utf-8-sig")
@@ -138,16 +132,18 @@ def write_report(res, stage, opinet_line, notes, previous):
     h, m, ago = res["hybrid_total"], res["pattern_total"], res["ago_total"]
     L = [f"# {t} CPI 예측 — {stage} ({datetime.now():%Y-%m-%d %H:%M})", "",
          f"**공식(현행 하이브리드) 전월비 {pct(h, p):+.2f}% · 전년비 {pct(h, ago):+.2f}% · 지수 {h:.2f}**", "",
-         f"직전월({res['prev']}) 실제 {p:.2f}. 패턴모델은 병행 기록(그림자)이며 공식이 아니다.", "",
-         "| 방식 | 지수 | 전월비 | 전년비 |" + (" 직전 회차 대비 |" if previous is not None else ""),
+         f"지수 기준 2025=100. 직전월({res['prev']}) 실제 {p:.2f}. 패턴모델은 병행 기록(그림자)이며 공식이 아니다.", "",
+         "| 방식 | 지수 | 전월비 | 전년비 |" + (" 직전 회차 대비(전월비 %p) |" if previous is not None else ""),
          "|---|---:|---:|---:|" + ("---:|" if previous is not None else "")]
     for name, v, col in [("현행 하이브리드", h, "현행하이브리드"), ("패턴모델", m, "패턴모델")]:
         row = f"| {name} | {v:.3f} | {pct(v, p):+.3f}% | {pct(v, ago):+.2f}% |"
-        if previous is not None:
-            row += f" {v - float(previous[col]):+.3f} |"
+        if previous is not None:  # 지수 기준이 달라도 비교되도록 전월비 차이로
+            row += f" {pct(v, p) - pct(float(previous[col]), float(previous['직전실제'])):+.3f} |"
         L.append(row)
     if previous is not None:
-        L += ["", f"직전 회차: {previous['회차']} ({previous['실행일시']})."]
+        base = previous.get("기준")
+        base = "2020=100" if pd.isna(base) else base
+        L += ["", f"직전 회차: {previous['회차']} ({previous['실행일시']}, {base})."]
     c = res["table"]
     L += ["", "## 대분류별 전월비", "", "| 대분류 | 현행 하이브리드 | 패턴모델 |", "|---|---:|---:|"]
     for k, r in c.iterrows():
@@ -167,11 +163,6 @@ def write_report(res, stage, opinet_line, notes, previous):
     if len(done):
         L += ["", f"## 지난달({res['prev']}) 실적 대비", "", "| 회차 | 현행 오차 | 패턴 오차 |", "|---|---:|---:|"]
         L += [f"| {r['회차']} | {r['현행오차%']:+.3f}% | {r['패턴오차%']:+.3f}% |" for _, r in done.iterrows()]
-    if t == "2026-12":
-        L += ["", "## 주의: 2025=100 기준개편",
-              "2026-12-18 개편 결과 공표, 12월 실적(12/31)부터 새 기준으로 발표된다. 위 지수는 2020=100 값이므로 "
-              "**실적과는 지수 수준이 아니라 전월비·전년비로 비교**해야 한다. 가중치·품목이 바뀌어 전년비는 소급 개정의 영향도 받는다. "
-              "2027년 1월 회차부터는 새 기준으로 패널을 다시 만들기 전까지 자동 예측이 중단된다."]
     REPORT_DIR.mkdir(exist_ok=True)
     path = REPORT_DIR / f"{t}_{stage}_{date.today():%m%d}.md"
     path.write_text("\n".join(L) + "\n", encoding="utf-8")
@@ -233,7 +224,7 @@ def run(a):
         files = [path, fm.SHADOW_LOG, RONE_CSV, OFFICIAL, PANEL,
                  SCRIPTS / "raw_opinet_gasoline_diesel_kerosene.tsv", SCRIPTS / "raw_opinet_auto_lpg.tsv",
                  SCRIPTS / f"forecast_{target}_bottomup_items.csv", SCRIPTS / f"forecast_{target}_pattern_items.csv",
-                 *SCRIPTS.glob("kosis_cpi_*.csv")]
+                 *SCRIPTS.glob("kosis2025_cpi_*.csv")]
         try:
             git("add", "--", *[str(f) for f in files if f.exists()], check=True)
             git("commit", "-q", "-m", f"CPI 예측 자동보고: {target} {stage}\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>", check=True)
